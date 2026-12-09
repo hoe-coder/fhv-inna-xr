@@ -1,0 +1,890 @@
+// ArNavigation — src/ar-navigation.ts
+
+import { byId, button, errorText, input, message } from './dom';
+import { THRESHOLD, canAdvance, distance, segments, toLocal, toWorld, validateRoute } from './routes';
+import type { Calibration, PlaybackRoute, Point, Position, Route } from './routes';
+
+// A-Frame and WebXR are provided by the browser/CDN, not bundled dependencies.
+declare const window: Window & { AFRAME?: any };
+interface Pose { transform: { position: Position; orientation: { x: number; y: number; z: number; w: number } }; emulatedPosition?: boolean }
+interface Space extends EventTarget {}
+interface HitSource { cancel(): void }
+interface Frame {
+  getViewerPose(space: Space): Pose | null;
+  getHitTestResults(source: HitSource): { getPose(space: Space): Pose | null }[];
+}
+interface Session extends EventTarget {
+  visibilityState: string;
+  domOverlayState?: { type: string };
+  requestReferenceSpace(type: string): Promise<Space>;
+  requestHitTestSource(options: { space: Space }): Promise<HitSource>;
+  requestAnimationFrame(callback: (time: number, frame: Frame) => void): number;
+  end(): Promise<void>;
+}
+interface Scene extends HTMLElement {
+  hasLoaded: boolean;
+  enterAR(): Promise<void>;
+  renderer: { xr: { getSession(): Session | null } };
+}
+
+// Chrome 156+ exposes WebXR projection layers; three.js then renders into them, but nothing appears in immersive-ar.
+// Removing the method makes three.js fall back to the classic XRWebGLLayer path.
+const binding = (globalThis as { XRWebGLBinding?: { prototype: Record<string, unknown> } }).XRWebGLBinding;
+if (binding) delete binding.prototype.createProjectionLayer;
+
+function registerArrow(aframe: NonNullable<typeof window.AFRAME>) {
+  // Reuse the cylinder + cone arrow, with +X as the canonical direction.
+  aframe.registerComponent('direction-arrow', {
+    schema: { length: { default: .45 }, direction: { type: 'vec3', default: '0 0 -1' }, color: { default: '#e53935' } },
+    init(this: any) {
+      this.shaft = document.createElement('a-cylinder');
+      this.head = document.createElement('a-cone');
+      this.el.append(this.shaft, this.head);
+    },
+    update(this: any) {
+      const length = this.data.length, shaft = length * .72, head = length * .28;
+      const direction = new aframe.THREE.Vector3(this.data.direction.x, 0, this.data.direction.z).normalize();
+      this.el.object3D.quaternion.setFromUnitVectors(new aframe.THREE.Vector3(1, 0, 0), direction);
+      this.shaft.setAttribute('geometry', `primitive: cylinder; radius: ${length * .06}; height: ${shaft}`);
+      this.head.setAttribute('geometry', `primitive: cone; radiusBottom: ${length * .20}; radiusTop: 0; height: ${head}`);
+      this.shaft.setAttribute('position', `${-head / 2} 0 0`);
+      this.head.setAttribute('position', `${shaft / 2} 0 0`);
+      for (const part of [this.shaft, this.head]) {
+        part.setAttribute('rotation', '0 0 -90');
+        part.setAttribute('material', `color: ${this.data.color}; roughness: 0.35`);
+      }
+    },
+  });
+}
+
+function loadAFrame(): Promise<NonNullable<typeof window.AFRAME>> {
+  return new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://aframe.io/releases/1.7.1/aframe.min.js';
+    script.onload = () => window.AFRAME
+      ? resolve(window.AFRAME)
+      : reject(new Error('A-Frame is unavailable. The map and QR check-in still work.'));
+    script.onerror = () => reject(new Error('A-Frame could not load. The map and QR check-in still work.'));
+    document.head.append(script);
+  });
+}
+
+interface ArEvents {
+  hasDraft(): boolean;
+  onRecordingComplete(route: Route): void;
+  onStateChange(supported: boolean, busy: boolean): void;
+}
+
+export class ArNavigation {
+  private readonly scene = document.querySelector<Scene>('a-scene')!;
+  private supported = false;
+  private starting = false;
+  private session: Session | null = null;
+  private space: Space | null = null;
+  private hitSource: HitSource | null = null;
+  private mode: 'record' | 'play' = 'record';
+  private activeRoute: PlaybackRoute | null = null;
+  private onArrival: (() => void) | undefined;
+  private points: Point[] = [];
+  private calibration: Calibration | null = null;
+  private origin: Position | null = null;
+  private viewer: Position | null = null;
+  private hit: Position | null = null;
+  private yaw: number | null = null;
+  private tracked = false;
+  private interrupted = false;
+  private segmentIndex = 0;
+  private arrived = false;
+  private renderedKey = '';
+
+  constructor(private readonly events: ArEvents) {
+    this.scene.addEventListener('enter-vr', () => { void this.setupSession(); });
+    button('origin').onclick = () => this.confirmOrigin();
+    button('heading').onclick = () => this.confirmHeading();
+    button('add').onclick = () => this.addPoint('arrow');
+    button('turn-left').onclick = () => this.addPoint('turn', 'left');
+    button('turn-right').onclick = () => this.addPoint('turn', 'right');
+    button('finish').onclick = () => this.addPoint('destination');
+    button('undo').onclick = () => this.undo();
+    button('advance').onclick = () => this.advance();
+    button('xr-exit').onclick = () => this.exit();
+    byId('xr-overlay').addEventListener('beforexrselect', event => event.preventDefault());
+  }
+
+  record(route: Route) { this.begin('record', route); }
+
+  play(route: PlaybackRoute, onArrival?: () => void) { this.begin('play', route, onArrival); }
+
+  private notifyState() {
+    this.events.onStateChange(this.supported, this.starting || !!this.session);
+  }
+
+  async probe() {
+    const xr = (navigator as Navigator & { xr?: { isSessionSupported(mode: string): Promise<boolean> } }).xr;
+    try {
+      if (!isSecureContext) throw new Error('HTTPS is required (localhost is allowed for development).');
+      if (!xr || !await xr.isSessionSupported('immersive-ar')) throw new Error('This browser/device does not support immersive WebXR AR. Use a compatible AR device and browser.');
+      const aframe = await loadAFrame();
+      registerArrow(aframe);
+      if (!this.scene.hasLoaded) await new Promise<void>(resolve => this.scene.addEventListener('loaded', () => resolve(), { once: true }));
+      this.supported = true;
+      byId('capability').textContent = 'Immersive AR is supported. Hit-test and DOM-overlay support will be required when you start; permission may be requested.';
+    } catch (error) { byId('capability').textContent = errorText(error); }
+    this.notifyState();
+  }
+
+  private begin(nextMode: 'record' | 'play', route: PlaybackRoute, onArrival?: () => void) {
+    if (!this.supported || this.starting || this.session) return;
+    this.mode = nextMode;
+    this.activeRoute = route;
+    this.onArrival = onArrival;
+    this.points = [];
+    this.calibration = null;
+    this.origin = null;
+    this.segmentIndex = 0;
+    this.arrived = false;
+    this.interrupted = false;
+    input('xr-spot').value = route.instructions.spot;
+    input('xr-facing').value = route.instructions.facing;
+    this.starting = true;
+    this.notifyState();
+    // No asynchronous capability checks here: preserve the click's user activation.
+    void this.scene.enterAR().catch(error => {
+      message(`AR could not start: ${errorText(error)}. Hit testing and DOM overlay are mandatory; check permissions, HTTPS and browser support.`, true);
+    }).finally(() => { this.starting = false; this.notifyState(); });
+  }
+
+  private async setupSession() {
+    const current = this.scene.renderer.xr.getSession();
+    if (!current || this.session === current) return;
+    this.session = current;
+    current.addEventListener('end', () => this.endSession(current), { once: true });
+    const start = this.activeRoute?.start ?? 'U328';
+    current.addEventListener('visibilitychange', () => {
+      if (current.visibilityState !== 'visible') this.interrupt(current, `Session interrupted. Exit and recalibrate at ${start}.`);
+    });
+    document.documentElement.classList.add('xr-active');
+    try {
+      if (!current.domOverlayState) throw new Error('DOM-overlay controls are unavailable.');
+      const space = await current.requestReferenceSpace('local');
+      if (this.session !== current) return;
+      this.space = space;
+      space.addEventListener('reset', () => {
+        this.interrupt(current, `XR reference space reset. Exit and recalibrate at ${start}.`);
+      });
+      const viewerSpace = await current.requestReferenceSpace('viewer');
+      if (this.session !== current) return;
+      const hitSource = await current.requestHitTestSource({ space: viewerSpace });
+      if (this.session !== current) {
+        hitSource.cancel();
+        return;
+      }
+      this.hitSource = hitSource;
+      const nextFrame = (_time: number, frame: Frame) => {
+        if (this.session !== current) return;
+        current.requestAnimationFrame(nextFrame);
+        this.updateFrame(frame);
+      };
+      current.requestAnimationFrame(nextFrame);
+    } catch (error) {
+      if (this.session !== current) return;
+      message(`WebXR setup failed: ${errorText(error)}. No fallback is used.`, true);
+      try { await current.end(); } catch { this.endSession(current); }
+    }
+  }
+
+  private interrupt(current: Session, status: string) {
+    if (this.session !== current) return;
+    this.interrupted = true;
+    this.loseTracking();
+    this.updateOverlay(status);
+  }
+
+  private loseTracking() {
+    this.tracked = false;
+    this.hit = null;
+    this.viewer = null;
+    this.yaw = null;
+    byId('arrows').setAttribute('visible', 'false');
+    byId('reticle').setAttribute('visible', 'false');
+  }
+
+  private endSession(current: Session) {
+    if (this.session !== current) return;
+    this.hitSource?.cancel();
+    this.hitSource = null;
+    this.session = null;
+    this.space = null;
+    this.loseTracking();
+    this.calibration = null;
+    this.origin = null;
+    this.renderedKey = '';
+    byId('arrows').replaceChildren();
+    document.documentElement.classList.remove('xr-active');
+    if (this.mode === 'record' && this.points.length && !this.events.hasDraft()) {
+      message('Recording ended before completion. Incomplete points were discarded; only finished tracks can be saved. Recalibrate at U328 to start again.');
+    }
+    this.points = [];
+    this.onArrival = undefined;
+    this.notifyState();
+  }
+
+  private updateFrame(frame: Frame) {
+    if (!this.session || !this.space || !this.hitSource) return;
+    if (this.interrupted || this.session.visibilityState !== 'visible') {
+      this.loseTracking();
+      this.updateOverlay(`Session interrupted. Exit and start again at ${this.activeRoute?.start ?? 'U328'}.`);
+      return;
+    }
+    try {
+      const pose = frame.getViewerPose(this.space);
+      if (!pose || pose.emulatedPosition) {
+        this.loseTracking();
+        this.updateOverlay('Tracking lost. Arrows hidden; controls paused. Move slowly to recover tracking.');
+        return;
+      }
+      const { x, y, z } = pose.transform.position;
+      this.tracked = true;
+      this.viewer = { x, y, z };
+      const q = pose.transform.orientation;
+      const fx = -2 * (q.x * q.z + q.w * q.y), fz = -(1 - 2 * (q.x * q.x + q.y * q.y));
+      this.yaw = Math.hypot(fx, fz) > .3 ? Math.atan2(-fx, -fz) : null;
+      const result = frame.getHitTestResults(this.hitSource)[0]?.getPose(this.space);
+      this.hit = null;
+      if (result) {
+        const rotation = result.transform.orientation;
+        const normalY = 1 - 2 * (rotation.x * rotation.x + rotation.z * rotation.z);
+        const p = result.transform.position;
+        if (normalY > .9 && (!this.origin || Math.abs(p.y - this.origin.y) < .25)) this.hit = { x: p.x, y: p.y, z: p.z };
+      }
+      const showHit = !!this.hit && (this.mode === 'record' || !this.origin);
+      byId('reticle').setAttribute('visible', String(showHit));
+      if (this.hit) byId('reticle').setAttribute('position', `${this.hit.x} ${this.hit.y + .015} ${this.hit.z}`);
+      this.renderArrows();
+      this.updateOverlay();
+    } catch {
+      this.loseTracking();
+      this.updateOverlay('Tracking data unavailable. Controls paused; exit and recalibrate if this persists.');
+    }
+  }
+
+  private updateOverlay(status?: string) {
+    const recording = this.mode === 'record', calibrated = !!this.calibration;
+    const start = this.activeRoute?.start ?? 'U328';
+    byId('xr-title').textContent = `${recording ? 'Record' : 'Walk'} · ${start} → ${this.activeRoute?.destination ?? ''}`;
+    byId('xr-edit').hidden = !recording || calibrated;
+    byId('xr-instructions').textContent = !this.origin ? `${input('xr-spot').value} Aim at that floor spot and confirm the origin.` : !calibrated ? `Stand at the same spot. Face: ${input('xr-facing').value}. Hold the phone looking horizontally in that direction, then explicitly confirm.` : recording ? 'Aim at the floor ahead. Add arrows along this corridor; mark each corner with Turn left or Turn right. Finish at the destination.' : `Destination: ${this.activeRoute?.destination}. Follow only this corridor segment.`;
+    const live = this.tracked && !this.interrupted;
+    for (const id of ['origin', 'heading', 'add', 'turn-left', 'turn-right', 'undo', 'finish', 'advance']) button(id).disabled = true;
+    button('origin').hidden = !!this.origin; button('origin').disabled = !live || !this.hit;
+    button('heading').hidden = !this.origin || calibrated; button('heading').disabled = !live || this.yaw === null || !this.viewer || !this.origin || distance(this.viewer, this.origin) > 1;
+    for (const id of ['add', 'turn-left', 'turn-right', 'undo', 'finish']) button(id).hidden = !recording || !calibrated || this.events.hasDraft();
+    for (const id of ['add', 'turn-left', 'turn-right', 'finish']) button(id).disabled = !live || !this.hit || !calibrated;
+    button('undo').disabled = !live || this.points.length < 2;
+    button('advance').hidden = recording || !calibrated || this.arrived;
+    if (!recording && calibrated && this.activeRoute) {
+      const all = segments(this.activeRoute), end = all[this.segmentIndex].at(-1)!;
+      const turnInstruction = end.turn ? `Turn ${end.turn}` : 'Corner';
+      button('advance').textContent = this.segmentIndex === all.length - 1 ? 'Confirm arrival' : end.turn ? `Confirm ${end.turn} turn` : 'Confirm corner';
+      button('advance').disabled = !canAdvance(this.viewer, this.calibration, end, live);
+      const meters = this.viewer ? distance(this.viewer, toWorld(end, this.calibration!)).toFixed(1) : '?';
+      status ??= this.arrived ? 'Arrival confirmed. Exit AR when ready.' : `Segment ${this.segmentIndex + 1} of ${all.length}. ${end.kind === 'turn' ? `${turnInstruction} in ${meters} m` : `${meters} m to destination`}; confirm within ${THRESHOLD} m.`;
+    }
+    if (!calibrated && this.origin && live) status ??= !this.viewer || distance(this.viewer, this.origin) > 1 ? 'Stand within 1 m of the selected floor origin to confirm your facing direction.' : this.yaw === null ? 'Hold the camera looking horizontally toward your described feature.' : 'Facing the recorded feature? Confirm the direction to finish calibration.';
+    byId('xr-status').textContent = status ?? (!live ? 'Waiting for tracking…' : !calibrated ? (this.hit ? 'Horizontal surface found. Confirm that it is the correct floor spot.' : 'Move the phone slowly to find the floor.') : recording ? `${this.points.length} points captured. ${this.hit ? 'Floor target ready.' : 'Find a floor target at the calibrated floor height.'}` : '');
+  }
+
+  private canInteract() { return this.tracked && !this.interrupted && !!this.session && this.session.visibilityState === 'visible'; }
+
+  private confirmOrigin() {
+    if (!this.canInteract() || !this.hit || this.origin) return;
+    if (!input('xr-spot').value.trim() || !input('xr-facing').value.trim()) { this.updateOverlay('Describe both the starting spot and facing direction first.'); return; }
+    this.origin = { ...this.hit }; this.updateOverlay();
+  }
+
+  private confirmHeading() {
+    if (!this.canInteract() || !this.origin || this.yaw === null || this.calibration || !this.viewer) return;
+    if (distance(this.viewer, this.origin) > 1) { this.updateOverlay('Stand within 1 m of the selected floor origin before confirming direction.'); return; }
+    if (!input('xr-spot').value.trim() || !input('xr-facing').value.trim()) { this.updateOverlay('Starting spot and facing instructions cannot be empty.'); return; }
+    this.calibration = { ...this.origin, yaw: this.yaw };
+    if (this.mode === 'record') this.points = [{ x: 0, z: 0, kind: 'arrow' }];
+    this.renderedKey = ''; this.updateOverlay();
+  }
+
+  private addPoint(kind: Point['kind'], turn?: Point['turn']) {
+    if (!this.canInteract() || !this.hit || !this.calibration || this.mode !== 'record' || this.events.hasDraft()) return;
+    const point: Point = { ...toLocal(this.hit, this.calibration), kind, ...(turn ? { turn } : {}) };
+    if (distance(point, this.points.at(-1)!) < .25) { this.updateOverlay('Select a floor point at least 0.25 m from the last point.'); return; }
+    if (Math.abs(point.x) > 500 || Math.abs(point.z) > 500 || this.points.length >= 500) { this.updateOverlay('Track limit reached (500 points, 500 m from origin). Undo a point or finish nearer the origin.'); return; }
+    this.points.push(point); this.renderedKey = '';
+    if (kind === 'destination') {
+      try {
+        const route = validateRoute({ ...this.activeRoute, instructions: { spot: input('xr-spot').value, facing: input('xr-facing').value }, points: [...this.points] });
+        this.events.onRecordingComplete(route);
+        void this.session?.end().catch(error => this.updateOverlay(`Track complete. Exit AR to save it: ${errorText(error)}`));
+      } catch (error) { this.points.pop(); this.updateOverlay(errorText(error)); }
+    } else this.updateOverlay();
+  }
+
+  private undo() {
+    if (!this.canInteract() || this.mode !== 'record' || this.points.length < 2 || this.events.hasDraft()) return;
+    this.points.pop();
+    this.renderedKey = '';
+    this.updateOverlay();
+  }
+
+  private advance() {
+    if (!this.activeRoute || !this.calibration || this.mode !== 'play' || this.arrived) return;
+    const all = segments(this.activeRoute), end = all[this.segmentIndex].at(-1)!;
+    if (!canAdvance(this.viewer, this.calibration, end, this.canInteract())) return;
+    if (this.segmentIndex === all.length - 1) {
+      this.arrived = true;
+      this.onArrival?.();
+    } else {
+      this.segmentIndex++;
+    }
+    this.renderedKey = '';
+    this.renderArrows();
+    this.updateOverlay();
+  }
+
+  private exit() { void this.session?.end().catch(error => this.updateOverlay(`Could not exit: ${errorText(error)}. Use the browser's exit control.`)); }
+
+  private renderArrows() {
+    const group = byId('arrows');
+    group.setAttribute('visible', String(this.tracked && !!this.calibration && !this.arrived && !this.interrupted));
+    const calibration = this.calibration;
+    if (!calibration || !this.activeRoute) return;
+    const key = `${this.mode}-${this.segmentIndex}-${this.points.length}-${this.arrived}`;
+    if (this.renderedKey === key) return;
+    this.renderedKey = key;
+    group.replaceChildren();
+    let visible: Point[];
+    if (this.mode === 'play') visible = segments(this.activeRoute)[this.segmentIndex];
+    else {
+      const lastTurn = this.points.findLastIndex(p => p.kind === 'turn');
+      visible = this.points.slice(Math.max(0, lastTurn));
+    }
+    visible.forEach((point, i) => {
+      const position = toWorld(point, calibration);
+      const next = visible[i + 1], previous = visible[i - 1];
+      const target = next ? toWorld(next, calibration) : previous ? position : toWorld({ x: point.x, z: point.z - 1 }, calibration);
+      const from = !next && previous ? toWorld(previous, calibration) : position;
+      let dx = target.x - from.x, dz = target.z - from.z;
+      if (!next && previous && point.kind === 'turn' && point.turn) {
+        [dx, dz] = point.turn === 'left' ? [dz, -dx] : [-dz, dx];
+      }
+      const arrow = document.createElement('a-entity');
+      arrow.setAttribute('position', `${position.x} ${position.y + .08} ${position.z}`);
+      arrow.setAttribute('direction-arrow', `length: 0.45; direction: ${dx} 0 ${dz}; color: ${point.kind === 'arrow' ? '#e53935' : '#167c42'}`);
+      group.append(arrow);
+    });
+  }
+}
+
+// MapNavigation — src/map-navigation.ts
+
+import { byId, button } from './dom';
+import type { QrScanner } from './qr-scanner';
+import type { PlaybackRoute } from './routes';
+import exampleMap from './graph/map.json';
+import { asPlaybackRoute, turnAt } from './graph/playback';
+import { findPath, getNode, getRooms } from './graph/routing';
+import type { MapNode } from './graph/types';
+
+const map = exampleMap;
+const svgNamespace = 'http://www.w3.org/2000/svg';
+
+function drawMap(svg: SVGSVGElement, path: MapNode[], start: MapNode | null, target: MapNode | null) {
+  const left = Math.min(...map.nodes.map(node => node.x));
+  const top = Math.max(...map.nodes.map(node => node.y));
+  const right = Math.max(...map.nodes.map(node => node.x));
+  const bottom = Math.min(...map.nodes.map(node => node.y));
+  const scale = 22, margin = 30;
+  svg.setAttribute('viewBox', `0 0 ${(right - left) * scale + margin * 2} ${(top - bottom) * scale + margin * 2}`);
+  const position = (node: MapNode) => [(node.x - left) * scale + margin, (top - node.y) * scale + margin];
+  const marker = (name: string, attrs: Record<string, string | number>) => {
+    const element = document.createElementNS(svgNamespace, name);
+    for (const [key, value] of Object.entries(attrs)) element.setAttribute(key, String(value));
+    svg.append(element);
+    return element;
+  };
+  svg.replaceChildren();
+  for (const edge of map.edges) {
+    const from = getNode(map, edge.from), to = getNode(map, edge.to);
+    if (!from || !to) continue;
+    const [x1, y1] = position(from), [x2, y2] = position(to);
+    marker('line', { x1, y1, x2, y2, class: 'map-edge' });
+  }
+  if (path.length > 1) {
+    marker('polyline', { points: path.map(node => position(node).join(',')).join(' '), class: 'map-path' });
+  }
+  for (const node of map.nodes) {
+    const [cx, cy] = position(node);
+    const role = node === start ? ' map-start' : node === target ? ' map-end' : '';
+    marker('circle', { cx, cy, r: role ? 9 : 5, class: 'map-node' + role });
+    if (node.room) {
+      marker('text', { x: cx, y: cy + (node.y < 0 ? 21 : -13), 'text-anchor': 'middle' }).textContent = node.name.replace('Raum ', '');
+    }
+  }
+}
+
+export class MapNavigation {
+  private readonly start = byId<HTMLSelectElement>('map-start');
+  private readonly destination = byId<HTMLSelectElement>('map-destination');
+  private readonly mapAr = button('map-ar');
+  private readonly checkIn = button('map-check-in');
+  private readonly scan = button('map-scan');
+  private readonly stop = button('map-stop-scan');
+  private readonly scannerElement = byId('map-scanner');
+  private readonly mapStatus = byId('map-status');
+  private readonly scanStatus = byId('map-scan-status');
+  private readonly list = byId<HTMLOListElement>('map-directions');
+  private readonly svg = document.querySelector<SVGSVGElement>('#floor-map')!;
+
+  private arSupported = false;
+  private arBusy = false;
+  private scannerBusy = false;
+  private scanner?: QrScanner;
+  private arRoute: PlaybackRoute | null = null;
+  private arDestination?: MapNode;
+  private nextCheckIn?: MapNode;
+
+  constructor(play: (route: PlaybackRoute, onArrival: () => void) => void) {
+    for (const node of map.nodes) this.start.add(new Option(node.name, node.id));
+    for (const room of getRooms(map)) this.destination.add(new Option(room.name, room.id));
+    const links = byId('map-marker-links');
+    for (const node of map.nodes) {
+      const link = document.createElement('a');
+      link.href = `${import.meta.env.BASE_URL}qr-codes/${node.id}.png`;
+      link.textContent = node.name;
+      links.append(link);
+    }
+
+    this.scan.onclick = () => { void this.startScanning(); };
+    this.stop.onclick = () => {
+      this.scanStatus.textContent = '';
+      void this.stopScanning();
+    };
+    this.start.onchange = () => this.render();
+    this.destination.onchange = () => this.render();
+    this.checkIn.onclick = () => { if (this.nextCheckIn) this.locate(this.nextCheckIn); };
+    this.mapAr.onclick = () => {
+      const end = this.arDestination;
+      if (this.arRoute && end) play(this.arRoute, () => this.locate(end));
+    };
+    this.render();
+  }
+
+  setArState(supported: boolean, busy: boolean) {
+    this.arSupported = supported;
+    this.arBusy = busy;
+    this.updateControls();
+  }
+
+  private updateControls() {
+    this.mapAr.disabled = !this.arSupported || this.arBusy || this.scannerBusy || !this.arRoute;
+    this.scan.disabled = this.scannerBusy || this.arBusy;
+    this.start.disabled = this.arBusy;
+    this.destination.disabled = this.arBusy;
+    this.checkIn.disabled = this.arBusy || this.scannerBusy;
+  }
+
+  private render() {
+    const here = getNode(map, this.start.value);
+    const there = getNode(map, this.destination.value);
+    const path = here && there ? findPath(map, here.id, there.id) ?? [] : [];
+    this.arRoute = asPlaybackRoute(path);
+    this.arDestination = path.at(-1);
+    this.nextCheckIn = path.find((_, index) => turnAt(path, index))
+      ?? (path.length > 1 ? this.arDestination : undefined);
+    drawMap(this.svg, path, here, there);
+
+    this.list.replaceChildren();
+    this.list.hidden = path.length < 2;
+    this.checkIn.hidden = !this.nextCheckIn;
+    if (this.nextCheckIn) this.checkIn.textContent = `I’m at ${this.nextCheckIn.name}`;
+    if (!here || !there) {
+      this.mapStatus.textContent = 'Choose a starting point or scan its QR code, then choose a room.';
+    } else if (here === there) {
+      this.mapStatus.textContent = `You’re at ${there.name}.`;
+    } else if (!path.length) {
+      this.mapStatus.textContent = 'There is no route between these points on this map.';
+    } else {
+      let total = 0;
+      for (let i = 1; i < path.length; i++) {
+        const node = path[i], previous = path[i - 1];
+        const distance = Math.hypot(node.x - previous.x, node.y - previous.y);
+        total += distance;
+        const turn = turnAt(path, i - 1);
+        const item = document.createElement('li');
+        item.textContent = `${turn ? `Turn ${turn} and go` : 'Go'} ${Math.round(distance)} m to ${node.name}.`;
+        this.list.append(item);
+      }
+      this.mapStatus.textContent = `${here.name} → ${there.name} · ${Math.round(total)} m`;
+    }
+    this.updateControls();
+  }
+
+  private locate(node: MapNode) {
+    this.start.value = node.id;
+    this.render();
+  }
+
+  private async startScanning() {
+    if (this.scannerBusy) return;
+    if (!isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+      this.scanStatus.textContent = 'QR scanning needs camera access on HTTPS. You can select your starting point instead.';
+      return;
+    }
+    this.scannerBusy = true;
+    this.scannerElement.hidden = false;
+    this.scanStatus.textContent = 'Starting the camera…';
+    this.updateControls();
+    let found = false;
+    let started = false;
+    try {
+      if (!this.scanner) {
+        const { QrScanner } = await import('./qr-scanner');
+        this.scanner = new QrScanner(this.scannerElement.id);
+      }
+      await this.scanner.start(({ node }) => {
+        if (found) return;
+        const match = getNode(map, node);
+        if (!match) {
+          this.scanStatus.textContent = 'This marker is not on the sample floor map.';
+          return;
+        }
+        found = true;
+        this.locate(match);
+        this.scanStatus.textContent = `Marker found at ${match.name}.`;
+        if (started) void this.stopScanning();
+      });
+      started = true;
+      if (found) {
+        await this.stopScanning();
+        return;
+      }
+      this.stop.hidden = false;
+      this.stop.disabled = false;
+      this.scanStatus.textContent = 'Point the camera at one of this map’s QR markers.';
+    } catch {
+      this.scanStatus.textContent = 'The camera could not start. Check camera permission or select your starting point.';
+      this.resetScannerControls();
+    }
+  }
+
+  private async stopScanning() {
+    this.stop.disabled = true;
+    try {
+      await this.scanner?.stop();
+      this.resetScannerControls();
+    } catch {
+      this.scanStatus.textContent = 'The camera could not stop. Use Stop camera to retry.';
+      this.stop.hidden = false;
+      this.stop.disabled = false;
+    }
+  }
+
+  private resetScannerControls() {
+    this.scannerElement.hidden = true;
+    this.stop.hidden = true;
+    this.stop.disabled = true;
+    this.scannerBusy = false;
+    this.updateControls();
+  }
+}
+
+// QrScanner — src/qr-scanner.ts
+
+import { Html5Qrcode } from 'html5-qrcode';
+import type { QRCodeData } from './graph/types';
+
+function isQRCodeData(value: unknown): value is QRCodeData {
+  return typeof value === 'object'
+    && value !== null
+    && 'node' in value
+    && typeof value.node === 'string'
+    && value.node !== '';
+}
+
+export class QrScanner {
+  private scanner: Html5Qrcode | null = null;
+  private stopping?: Promise<void>;
+
+  constructor(private readonly elementId: string) {}
+
+  async start(onScan: (data: QRCodeData) => void) {
+    await this.stop();
+    const scanner = new Html5Qrcode(this.elementId);
+    await scanner.start(
+      { facingMode: 'environment' },
+      { fps: 10, qrbox: { width: 250, height: 250 }, aspectRatio: 1.0 },
+      decodedText => {
+        let data: unknown;
+        try {
+          data = JSON.parse(decodedText);
+        } catch { return; }
+        if (isQRCodeData(data)) onScan(data);
+      },
+      () => {},
+    );
+    this.scanner = scanner;
+  }
+
+  async stop() {
+    if (this.stopping) return this.stopping;
+    const scanner = this.scanner;
+    if (!scanner) return;
+    this.stopping = scanner.stop().then(() => {
+      this.scanner = null;
+      scanner.clear();
+    }).finally(() => { this.stopping = undefined; });
+    return this.stopping;
+  }
+}
+
+// RouteLibrary — src/route-library.ts
+
+import { MAX_ROUTES, parseLibrary, serializeLibrary, validateRoute } from './routes';
+import type { Route } from './routes';
+
+const STORAGE_KEY = 'inna.u328.routes.v1';
+
+export class RouteLibrary {
+  private routes: Route[] = [];
+  private draftRoute: Route | null = null;
+  private rawStorage: string | null = null;
+  private storageBlocked = false;
+
+  constructor(private readonly storage: () => Storage = () => localStorage) {}
+
+  get savedRoutes(): readonly Route[] { return this.routes; }
+  get draft(): Route | null { return this.draftRoute; }
+  get rawBackup(): string | null { return this.rawStorage; }
+  get blocked(): boolean { return this.storageBlocked; }
+  get canSave(): boolean { return !this.storageBlocked && this.routes.length < MAX_ROUTES; }
+
+  load() {
+    try {
+      this.rawStorage = this.storage().getItem(STORAGE_KEY);
+      this.routes = this.rawStorage === null ? [] : parseLibrary(this.rawStorage);
+      this.storageBlocked = false;
+    } catch (error) {
+      this.storageBlocked = true;
+      throw error;
+    }
+  }
+
+  setDraft(route: Route | null) {
+    this.draftRoute = route;
+  }
+
+  saveDraft(): Route | null {
+    if (!this.draftRoute) return null;
+    const saved = validateRoute({ ...this.draftRoute, id: crypto.randomUUID() });
+    this.persist([...this.routes, saved]);
+    this.draftRoute = null;
+    return saved;
+  }
+
+  delete(id: string) {
+    this.persist(this.routes.filter(route => route.id !== id));
+  }
+
+  clear() {
+    this.storage().removeItem(STORAGE_KEY);
+    this.storageBlocked = false;
+    this.rawStorage = null;
+    this.routes = [];
+  }
+
+  private persist(next: Route[]) {
+    if (this.storageBlocked) {
+      throw new Error('Storage is blocked. Export the unsaved track or recover storage first.');
+    }
+    const storage = this.storage();
+    if (storage.getItem(STORAGE_KEY) !== this.rawStorage) {
+      this.storageBlocked = true;
+      throw new Error('Stored data changed in another tab. Reload before saving; export any unsaved track first');
+    }
+    const raw = serializeLibrary(next);
+    storage.setItem(STORAGE_KEY, raw);
+    this.routes = next;
+    this.rawStorage = raw;
+  }
+}
+
+// RouteLibraryView — src/route-library-view.ts
+
+import { byId, button, errorText, input, message } from './dom';
+import { RouteLibrary } from './route-library';
+import { MAX_BYTES, parseRoute, segments, serialize, validateRoute } from './routes';
+import type { Route } from './routes';
+
+export class RouteLibraryView {
+  private readonly selector = byId<HTMLSelectElement>('route-select');
+  private arSupported = false;
+  private arBusy = false;
+
+  constructor(
+    private readonly library: RouteLibrary,
+    record: (route: Route) => void,
+    play: (route: Route) => void,
+  ) {
+    this.selector.addEventListener('change', () => this.render());
+    button('export').onclick = () => this.exportRoute(this.selected());
+    button('export-draft').onclick = () => this.exportRoute(this.library.draft);
+    button('export-storage').onclick = () => {
+      const raw = this.library.rawBackup;
+      if (raw !== null) this.download(raw, 'inna-unreadable-storage.json');
+    };
+    button('clear-storage').onclick = () => this.clearStorage();
+    button('delete').onclick = () => this.deleteSelected();
+    button('save').onclick = () => this.saveDraft();
+    button('discard').onclick = () => {
+      if (!confirm('Discard the unsaved track?')) return;
+      this.library.setDraft(null);
+      this.render();
+    };
+    byId('import').addEventListener('change', () => { void this.importFile(); });
+    byId('record-form').addEventListener('submit', event => {
+      event.preventDefault();
+      try {
+        const route = this.newRoute();
+        if (this.library.draft) {
+          message('Save, export and discard, or discard the existing unsaved track before recording another.', true);
+          return;
+        }
+        record(route);
+      } catch (error) { message(errorText(error), true); }
+    });
+    button('play').onclick = () => {
+      const route = this.selected();
+      if (route) play(route);
+    };
+
+    try {
+      this.library.load();
+    } catch (error) {
+      message(`Local storage could not be loaded: ${errorText(error)}. Nothing has been overwritten. Recording, import and JSON export remain available.`, true);
+    }
+    this.render();
+  }
+
+  setArState(supported: boolean, busy: boolean) {
+    this.arSupported = supported;
+    this.arBusy = busy;
+    this.render();
+  }
+
+  showRecording(route: Route) {
+    this.library.setDraft(route);
+    message('Track completed but not yet saved. Save as new track or export JSON below.');
+    this.render();
+  }
+
+  private selected() {
+    return this.library.savedRoutes.find(route => route.id === this.selector.value);
+  }
+
+  private render(selectId = this.selector.value) {
+    const { savedRoutes, draft, blocked, rawBackup, canSave } = this.library;
+    this.selector.replaceChildren();
+    if (!savedRoutes.length) this.selector.add(new Option('No saved routes', ''));
+    for (const route of savedRoutes) this.selector.add(new Option(route.destination, route.id));
+    if (savedRoutes.some(route => route.id === selectId)) this.selector.value = selectId;
+    const route = this.selected();
+    byId('route-details').textContent = route
+      ? `${route.points.length} points · ${segments(route).length} corridor segments. Start at U328: ${route.instructions.spot}. Face: ${route.instructions.facing}`
+      : 'No routes saved yet. Import a route JSON file or create a track.';
+    const arUnavailable = !this.arSupported || this.arBusy;
+    button('play').disabled = !route || arUnavailable;
+    button('record').disabled = arUnavailable;
+    button('export').disabled = !route;
+    button('delete').disabled = !route || blocked;
+    byId('storage-recovery').hidden = !blocked;
+    button('export-storage').disabled = rawBackup === null;
+    byId('draft-panel').hidden = !draft;
+    byId('draft-details').textContent = draft
+      ? `U328 → ${draft.destination} · ${draft.points.length} points. Starting spot: ${draft.instructions.spot}. Face: ${draft.instructions.facing}`
+      : '';
+    button('save').disabled = !canSave;
+  }
+
+  private download(raw: string, filename: string) {
+    const url = URL.createObjectURL(new Blob([raw], { type: 'application/json' }));
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = filename;
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  private exportRoute(route: Route | null | undefined) {
+    if (route) this.download(serialize(route), `inna-${route.id}.json`);
+  }
+
+  private clearStorage() {
+    if (!confirm('Clear unreadable local storage? Export the original data first. This cannot be undone.')) return;
+    try {
+      this.library.clear();
+      message('Unreadable storage cleared. Save your unsaved track explicitly.');
+      this.render();
+    } catch (error) { message(`Storage could not be cleared: ${errorText(error)}`, true); }
+  }
+
+  private deleteSelected() {
+    const route = this.selected();
+    if (!route || !confirm(`Delete the route to "${route.destination}" locally? Export it first if you need a backup.`)) return;
+    try {
+      this.library.delete(route.id);
+      message('Track deleted.');
+    } catch (error) { this.reportSaveError(error); }
+    this.render();
+  }
+
+  private saveDraft() {
+    try {
+      const saved = this.library.saveDraft();
+      if (!saved) return;
+      message('Saved as a new local track. Export JSON for a separate backup.');
+      this.render(saved.id);
+    } catch (error) {
+      this.reportSaveError(error);
+      this.render();
+    }
+  }
+
+  private reportSaveError(error: unknown) {
+    message(`Could not save local changes: ${errorText(error)}. Your unsaved track is still available for JSON export.`, true);
+  }
+
+  private async importFile() {
+    const control = byId<HTMLInputElement>('import');
+    const file = control.files?.[0];
+    if (!file) return;
+    try {
+      if (file.size > MAX_BYTES) throw new Error('File exceeds the 1 MB limit.');
+      const imported = parseRoute(await file.text());
+      if (this.library.draft && !confirm('Replace the unsaved track with this import? Export it first if needed.')) return;
+      this.library.setDraft(imported);
+      this.render();
+      message('Imported and validated. Review the destination and starting instructions, then Save as new track.');
+    } catch (error) {
+      message(`Import failed: ${errorText(error)}`, true);
+    } finally { control.value = ''; }
+  }
+
+  private newRoute(): Route {
+    return validateRoute({
+      id: crypto.randomUUID(),
+      start: 'U328',
+      destination: input('destination').value.trim(),
+      instructions: { spot: input('start-spot').value.trim(), facing: input('start-facing').value.trim() },
+      points: [{ x: 0, z: 0, kind: 'arrow' }, { x: 0, z: -1, kind: 'destination' }],
+    });
+  }
+}
