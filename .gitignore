@@ -1,7 +1,4 @@
-node_modules/
 .idea/
-
-dist/
-.claude/
-
+node_modules/
 .DS_Store
+dist/
