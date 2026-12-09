@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#17474d" />
+    <title>InnaXR · Indoor navigation</title>
+  </head>
+  <body>
+    <header class="fhv-header">
+      <a class="brand" href="./" aria-label="InnaXR home">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span>INNA<span class="brand-suffix">XR</span></span>
+      </a>
+      <span>Indoor navigation</span>
+    </header>
+    <main>
+      <section class="intro"><h1>Where are you heading?</h1><p>Choose your location and a destination. Follow the directions on the map or walk the route in AR on a compatible device.</p></section>
+      <p id="message" role="status" aria-live="polite"></p>
+      <section class="workspace map-workspace" aria-labelledby="map-heading">
+        <section>
+          <h2 id="map-heading">Find a room</h2>
+          <p class="hint">Third-floor demo. The sample coordinates do not represent a surveyed floor.</p>
+          <label for="map-start">Current location</label>
+          <select id="map-start"><option value="">Select a location</option></select>
+          <div class="actions">
+            <button type="button" class="secondary" id="map-scan">Scan location QR</button>
+            <button type="button" class="secondary" id="map-stop-scan" hidden disabled>Stop camera</button>
+          </div>
+          <p id="map-scan-status" role="status"></p>
+          <div id="map-scanner" hidden></div>
+          <label for="map-destination">Destination room</label>
+          <select id="map-destination"><option value="">Select a room</option></select>
+          <div class="actions"><button type="button" id="map-ar" disabled>Walk in AR</button></div>
+          <p id="capability" class="hint" role="status">Checking AR support…</p>
+        </section>
+        <section aria-labelledby="map-route-heading">
+          <h2 id="map-route-heading">Route on the demo floor</h2>
+          <svg id="floor-map" role="img" aria-label="Schematic map of third-floor corridors and the highlighted route"></svg>
+          <p id="map-status" role="status"></p>
+          <ol id="map-directions" hidden></ol>
+          <button type="button" class="secondary" id="map-check-in" hidden>Confirm waypoint</button>
+        </section>
+      </section>
+      <details class="map-markers"><summary>Sample QR markers</summary><div id="map-marker-links"></div></details>
+      <details id="recorded-routes"><summary>Recorded AR routes from U328</summary>
+      <div class="workspace">
+        <section aria-labelledby="library-heading">
+          <h2 id="library-heading">Your routes</h2>
+          <label for="route-select">Saved destination</label>
+          <select id="route-select"><option value="">No saved routes</option></select>
+          <p id="route-details">Record or import your first route.</p>
+          <div class="actions"><button id="play" disabled>Walk selected route</button><button id="export" class="secondary" disabled>Export JSON</button><button id="delete" class="secondary" disabled>Delete selected</button></div>
+          <label for="import">Import a route JSON file</label><input id="import" type="file" accept=".json,application/json" />
+          <p class="hint">Imports are previewed as an unsaved track. Save explicitly to add a new copy; existing tracks are never replaced.</p>
+          <div id="storage-recovery" hidden><p>Stored data could not be read. It has not been replaced. Export the original data before clearing storage.</p><button id="export-storage" class="secondary">Export original storage</button><button id="clear-storage" class="secondary">Clear unreadable storage…</button></div>
+        </section>
+        <section id="create-track" aria-labelledby="record-heading">
+          <h2 id="record-heading" tabindex="-1">Create a track</h2>
+          <form id="record-form">
+            <label for="destination">Destination room</label><input id="destination" maxlength="40" required placeholder="Room identifier" />
+            <label for="start-spot">Exact starting spot at U328</label><textarea id="start-spot" maxlength="400" required placeholder="Describe a repeatable floor spot at U328"></textarea>
+            <label for="start-facing">Direction to face at that spot</label><textarea id="start-facing" maxlength="400" required placeholder="Describe a fixed visible feature to face"></textarea>
+            <p class="hint">Use the same spot and direction every session. These instructions travel with the JSON file.</p>
+            <button id="record" type="submit" disabled>Record in WebXR</button>
+          </form>
+        </section>
+      </div>
+      <section id="draft-panel" hidden aria-labelledby="draft-heading"><h2 id="draft-heading">Unsaved track</h2><p id="draft-details"></p><div class="actions"><button id="save">Save as new track</button><button id="export-draft" class="secondary">Export unsaved JSON</button><button id="discard" class="secondary">Discard unsaved track</button></div></section>
+      </details>
+      <aside><h2>Before you walk in AR</h2><p>Confirm a physical starting spot and face the first waypoint. The app shows one corridor segment at a time. Confirm each corner within 1.5 m to reveal the next segment. Arrow placement can drift.</p></aside>
+      <details><summary>Campus overview</summary><img class="campus-map" src="./uvw.svg" alt="Overview of the FHV U, V and W buildings; not a tracked navigation map" /></details>
+    </main>
+    <div id="xr-overlay">
+      <div class="xr-panel"><strong id="xr-title">U328 calibration</strong><p id="xr-instructions"></p><p id="xr-status" role="status" aria-live="polite"></p></div>
+      <div class="xr-panel xr-controls">
+        <div id="xr-edit"><label for="xr-spot">U328 starting spot</label><textarea id="xr-spot" maxlength="400"></textarea><label for="xr-facing">Facing direction</label><textarea id="xr-facing" maxlength="400"></textarea></div>
+        <div class="actions"><button id="origin">Confirm floor origin</button><button id="heading">Confirm facing direction</button><button id="add">Add arrow</button><button id="turn-left">Turn left</button><button id="turn-right">Turn right</button><button id="undo" class="secondary">Undo last point</button><button id="finish">Finish at destination</button><button id="advance">Confirm corner</button><button id="xr-exit" class="secondary">Exit AR</button></div>
+      </div>
+    </div>
+    <a-scene embedded renderer="alpha: true" vr-mode-ui="enabled: false" webxr="referenceSpaceType: local; requiredFeatures: hit-test, dom-overlay; overlayElement: #xr-overlay">
+      <a-entity id="arrows" visible="false"></a-entity>
+      <a-ring id="reticle" visible="false" rotation="-90 0 0" radius-inner="0.09" radius-outer="0.12" material="color: #97cff1; shader: flat; side: double"></a-ring>
+      <a-entity camera position="0 0 0" look-controls="enabled: false"></a-entity>
+    </a-scene>
+    <script type="module" src="/src/index.ts"></script>
+  </body>
+</html>
