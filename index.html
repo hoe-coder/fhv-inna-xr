@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#17474d" />
     <title>InnaXR · Indoor navigation</title>
   </head>
@@ -68,9 +68,28 @@
       </div>
       <section id="draft-panel" hidden aria-labelledby="draft-heading"><h2 id="draft-heading">Unsaved track</h2><p id="draft-details"></p><div class="actions"><button id="save">Save as new track</button><button id="export-draft" class="secondary">Export unsaved JSON</button><button id="discard" class="secondary">Discard unsaved track</button></div></section>
       </details>
-      <aside><h2>Before you walk in AR</h2><p>Confirm a physical starting spot and face the first waypoint. The app shows one corridor segment at a time. Confirm each corner within 1.5 m to reveal the next segment. Arrow placement can drift.</p></aside>
+      <aside><h2>Before you walk in AR</h2><p id="ar-walk-help">Confirm a physical starting spot and face the first waypoint. The app shows one corridor segment at a time. Confirm each corner within 1.5 m to reveal the next segment. Arrow placement can drift.</p></aside>
       <details><summary>Campus overview</summary><img class="campus-map" src="./uvw.svg" alt="Overview of the FHV U, V and W buildings; not a tracked navigation map" /></details>
     </main>
+    <dialog id="camera-walk" aria-labelledby="camera-walk-title">
+      <video id="walk-video" autoplay muted playsinline aria-hidden="true"></video>
+      <div class="camera-walk-panels">
+        <div class="xr-panel">
+          <strong id="camera-walk-title">Camera guidance</strong>
+          <p id="walk-instruction"></p>
+          <p id="walk-status" role="status"></p>
+        </div>
+        <span id="walk-arrow" aria-hidden="true" hidden>⬆</span>
+        <div class="xr-panel">
+          <p>Stop at each waypoint before checking in.</p>
+          <div class="actions">
+            <button type="button" class="secondary" id="walk-align" hidden>Align arrow</button>
+            <button type="button" id="walk-next" hidden>Confirm waypoint</button>
+            <button type="button" class="secondary" id="walk-exit" autofocus>Exit AR</button>
+          </div>
+        </div>
+      </div>
+    </dialog>
     <div id="xr-overlay">
       <div class="xr-panel"><strong id="xr-title">U328 calibration</strong><p id="xr-instructions"></p><p id="xr-status" role="status" aria-live="polite"></p></div>
       <div class="xr-panel xr-controls">

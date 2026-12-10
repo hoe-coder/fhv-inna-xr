@@ -119,3 +119,44 @@ a-scene { position: fixed !important; width: 1px !important; height: 1px !import
 #map-scan-status:empty { display: none; }
 #map-marker-links { display: flex; flex-wrap: wrap; gap: 12px 16px; padding: 14px 0; }
 #map-marker-links a { color: var(--petrol); }
+
+#camera-walk {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: #152321;
+}
+#walk-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.camera-walk-panels {
+  position: relative;
+  height: 100%;
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  align-items: center;
+  justify-items: center;
+  gap: 8px;
+  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+    max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+}
+.camera-walk-panels .actions { margin-top: 8px; }
+#walk-arrow {
+  grid-row: 2;
+  display: grid;
+  place-items: center;
+  width: 1.6em;
+  height: 1.6em;
+  border-radius: 50%;
+  color: white;
+  background: #17474de6;
+  font-size: clamp(2rem, 12vmin, 4rem);
+  line-height: 1;
+}
+.camera-walk-panels > :last-child { grid-row: 3; }
+#walk-status:empty { display: none; }

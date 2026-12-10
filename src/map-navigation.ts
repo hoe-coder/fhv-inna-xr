@@ -61,10 +61,10 @@ export class MapNavigation {
   private scannerBusy = false;
   private scanner?: QrScanner;
   private arRoute: PlaybackRoute | null = null;
-  private arDestination?: MapNode;
+  private path: MapNode[] = [];
   private nextCheckIn?: MapNode;
 
-  constructor(play: (route: PlaybackRoute, onArrival: () => void) => void) {
+  constructor(play: (route: PlaybackRoute, path: MapNode[], onCheckIn: (waypoint: MapNode) => void) => void) {
     for (const node of map.nodes) this.start.add(new Option(node.name, node.id));
     for (const room of getRooms(map)) this.destination.add(new Option(room.name, room.id));
     const links = byId('map-marker-links');
@@ -84,8 +84,7 @@ export class MapNavigation {
     this.destination.onchange = () => this.render();
     this.checkIn.onclick = () => { if (this.nextCheckIn) this.locate(this.nextCheckIn); };
     this.mapAr.onclick = () => {
-      const end = this.arDestination;
-      if (this.arRoute && end) play(this.arRoute, () => this.locate(end));
+      if (this.arRoute) play(this.arRoute, this.path, waypoint => this.locate(waypoint));
     };
     this.render();
   }
@@ -109,9 +108,9 @@ export class MapNavigation {
     const there = getNode(map, this.destination.value);
     const path = here && there ? findPath(map, here.id, there.id) ?? [] : [];
     this.arRoute = asPlaybackRoute(path);
-    this.arDestination = path.at(-1);
+    this.path = path;
     this.nextCheckIn = path.find((_, index) => turnAt(path, index))
-      ?? (path.length > 1 ? this.arDestination : undefined);
+      ?? (path.length > 1 ? path.at(-1) : undefined);
     drawMap(this.svg, path, here, there);
 
     this.list.replaceChildren();
